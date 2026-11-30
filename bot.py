@@ -37,15 +37,15 @@ PORT = int(os.getenv("PORT", "10000"))
 ZONA_HORARIA = ZoneInfo("America/Guayaquil")
 
 ENCABEZADOS = [
-    "Región",
-    "Fecha de registro",
-    "Usuario",
+    "Registro",
+    "Fecha de actualización",
+    "Nombre de usuario",
     "Departamento",
-    "Estado",
+    "Estado de actualización",
 ]
 
 # Estados de ConversationHandler
-USUARIO, DEPARTAMENTO, ESTADO, BUSCAR, ELIMINAR, CONFIRMAR = range(6)
+REGION, USUARIO, DEPARTAMENTO, ESTADO, BUSCAR, ELIMINAR, CONFIRMAR = range(7)
 
 # Textos de los botones del menú
 BOTONES_MENU = [
@@ -53,6 +53,8 @@ BOTONES_MENU = [
     ["🗑 Eliminar usuario", "❌ Cancelar"],
 ]
 
+REGIONES = ["R1", "R2"]
+BOTONES_REGION = [REGIONES, ["❌ Cancelar"]]
 BOTONES_ESTADO = [["Realizado", "Pendiente"]]
 BOTONES_CONFIRMACION = [["Sí, eliminar", "No, cancelar"]]
 
@@ -148,8 +150,9 @@ def texto_registro(registro):
 # 4. GUARDAR REGISTROS
 # ==================================================
 
-def guardar_registro(usuario, departamento, estado):
+def guardar_registro(usuario, departamento, estado, region):
     usuario = usuario.strip().upper()
+    departamento = departamento.strip().upper()
 
     fila_existente, _ = consultar_usuario(usuario)
     if fila_existente is not None:
@@ -159,7 +162,7 @@ def guardar_registro(usuario, departamento, estado):
 
     # RAW guarda la fecha como texto tal cual, sin que Sheets la reinterprete.
     obtener_hoja().append_row(
-        ["R1", fecha, usuario, departamento, estado],
+        [region, fecha, usuario, departamento, estado],
         value_input_option="RAW",
     )
 
@@ -212,7 +215,33 @@ async def nuevo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "📝 NUEVO REGISTRO\n\n"
-        "Paso 1 de 3\n"
+        "Paso 1 de 4\n"
+        "Selecciona la región:",
+        reply_markup=ReplyKeyboardMarkup(
+            BOTONES_REGION,
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        ),
+    )
+
+    return REGION
+
+
+async def recibir_region(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    region = update.message.text.strip().upper()
+
+    if region not in REGIONES:
+        await update.message.reply_text("Selecciona R1 o R2.")
+        return REGION
+
+    context.user_data["region"] = region
+
+    await update.message.reply_text(
+        f"Región: {region}\n\n"
+        "Paso 2 de 4\n"
         "Escribe el nombre del usuario.\n"
         "Se guardará automáticamente en MAYÚSCULAS.",
         reply_markup=teclado_menu(),
@@ -245,8 +274,9 @@ async def recibir_usuario(
 
     await update.message.reply_text(
         f"Usuario: {usuario}\n\n"
-        "Paso 2 de 3\n"
-        "¿A qué departamento pertenece?"
+        "Paso 3 de 4\n"
+        "¿A qué departamento pertenece?\n"
+        "Se guardará automáticamente en MAYÚSCULAS."
     )
 
     return DEPARTAMENTO
@@ -256,7 +286,7 @@ async def recibir_departamento(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    departamento = update.message.text.strip()
+    departamento = update.message.text.strip().upper()
 
     if not departamento:
         await update.message.reply_text(
@@ -267,7 +297,7 @@ async def recibir_departamento(
     context.user_data["departamento"] = departamento
 
     await update.message.reply_text(
-        "Paso 3 de 3\n"
+        "Paso 4 de 4\n"
         "Selecciona el estado del equipo:",
         reply_markup=ReplyKeyboardMarkup(
             BOTONES_ESTADO,
@@ -297,6 +327,7 @@ async def recibir_estado(
         return ESTADO
 
     estado = opciones[respuesta]
+    region = context.user_data.get("region")
     usuario = context.user_data.get("usuario")
     departamento = context.user_data.get("departamento")
 
@@ -305,6 +336,7 @@ async def recibir_estado(
             usuario,
             departamento,
             estado,
+            region,
         )
 
         if not guardado:
@@ -318,7 +350,7 @@ async def recibir_estado(
 
             await update.message.reply_text(
                 "✅ REGISTRO GUARDADO\n\n"
-                f"Región: R1\n"
+                f"Región: {region}\n"
                 f"Fecha: {fecha}\n"
                 f"Usuario: {usuario}\n"
                 f"Departamento: {departamento}\n"
@@ -585,6 +617,8 @@ def main():
             MessageHandler(FILTRO_MENU, menu_desde_texto),
         ],
         states={
+            REGION: handlers_de_estado(recibir_region),
+
             USUARIO: handlers_de_estado(recibir_usuario),
 
             DEPARTAMENTO: handlers_de_estado(recibir_departamento),
