@@ -1,7 +1,8 @@
 import json
 import os
+import re
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -70,12 +71,134 @@ def teclado_menu():
     )
 
 
+# ==================================================
+# 2. ESTILOS (copiados del Excel Registro_Forti.xlsx)
+# ==================================================
+
+def _rgb(hexcolor):
+    """Convierte '83CAEB' al formato de color que usa la API de Sheets."""
+    h = hexcolor.lstrip("#")
+    return {
+        "red": int(h[0:2], 16) / 255,
+        "green": int(h[2:4], 16) / 255,
+        "blue": int(h[4:6], 16) / 255,
+    }
+
+
+BLANCO = _rgb("FFFFFF")
+NEGRO = _rgb("000000")
+COLOR_ENCABEZADO = _rgb("83CAEB")
+
+ESTILO_ESTADO = {
+    "REALIZADO": {"fondo": _rgb("B3E5A1"), "texto": _rgb("3A7D22")},
+    # El Excel no tiene ejemplo de PENDIENTE: este color es una sugerencia.
+    "PENDIENTE": {"fondo": _rgb("FFEB9C"), "texto": _rgb("9C5700")},
+}
+
+
+def _formato(hoja_id, fila, col_ini, col_fin, fondo, texto, negrita, num=None):
+    """Genera una petición de formato para un rango de celdas de una fila.
+
+    fila: número de fila (1 = primera fila de la hoja).
+    col_ini / col_fin: índices de columna (0 = A), col_fin no incluida.
+    """
+    formato = {
+        "backgroundColor": fondo,
+        "textFormat": {"bold": negrita, "foregroundColor": texto},
+        "horizontalAlignment": "CENTER",
+    }
+    if num:
+        formato["numberFormat"] = num
+
+    return {
+        "repeatCell": {
+            "range": {
+                "sheetId": hoja_id,
+                "startRowIndex": fila - 1,
+                "endRowIndex": fila,
+                "startColumnIndex": col_ini,
+                "endColumnIndex": col_fin,
+            },
+            "cell": {"userEnteredFormat": formato},
+            "fields": "userEnteredFormat(backgroundColor,textFormat,"
+                      "horizontalAlignment,numberFormat)",
+        }
+    }
+
 
 # ==================================================
-# 2. CONEXIÓN A GOOGLE SHEETS
+# 3. CONEXIÓN A GOOGLE SHEETS
 # ==================================================
 
 _hoja = None
+
+
+def preparar_hoja(hoja):
+    """Encabezado, anchos, lista R1/R2 y filtro, igual que el Excel."""
+    hoja.append_row(ENCABEZADOS)
+    sid = hoja.id
+
+    anchos = [103, 178, 153, 142, 196]  # píxeles (equivalen al Excel)
+    peticiones = [
+        {
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": sid,
+                    "dimension": "COLUMNS",
+                    "startIndex": i,
+                    "endIndex": i + 1,
+                },
+                "properties": {"pixelSize": px},
+                "fields": "pixelSize",
+            }
+        }
+        for i, px in enumerate(anchos)
+    ]
+
+    # Encabezado: negrita, centrado, fondo azul celeste
+    peticiones.append(
+        _formato(sid, 1, 0, 5, COLOR_ENCABEZADO, NEGRO, True)
+    )
+
+    # Lista desplegable R1/R2 en la columna A
+    peticiones.append({
+        "setDataValidation": {
+            "range": {
+                "sheetId": sid,
+                "startRowIndex": 1,
+                "endRowIndex": 1000,
+                "startColumnIndex": 0,
+                "endColumnIndex": 1,
+            },
+            "rule": {
+                "condition": {
+                    "type": "ONE_OF_LIST",
+                    "values": [
+                        {"userEnteredValue": "R1"},
+                        {"userEnteredValue": "R2"},
+                    ],
+                },
+                "showCustomUi": True,
+                "strict": True,
+            },
+        }
+    })
+
+    # Filtro en el encabezado
+    peticiones.append({
+        "setBasicFilter": {
+            "filter": {
+                "range": {
+                    "sheetId": sid,
+                    "startRowIndex": 0,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": 5,
+                }
+            }
+        }
+    })
+
+    hoja.spreadsheet.batch_update({"requests": peticiones})
 
 
 def obtener_hoja():
@@ -101,7 +224,7 @@ def obtener_hoja():
             hoja.update_title("Registros")
 
         if not hoja.get_all_values():
-            hoja.append_row(ENCABEZADOS)
+            preparar_hoja(hoja)
 
         _hoja = hoja
 
@@ -109,7 +232,7 @@ def obtener_hoja():
 
 
 # ==================================================
-# 3. FUNCIONES DE CONSULTA Y FORMATO
+# 4. FUNCIONES DE CONSULTA Y FORMATO
 # ==================================================
 
 def consultar_usuario(usuario):
@@ -146,31 +269,55 @@ def texto_registro(registro):
         f"Estado: {registro[4]}"
     )
 
+
 # ==================================================
-# 4. GUARDAR REGISTROS
+# 5. GUARDAR REGISTROS (con el formato del Excel)
 # ==================================================
 
 def guardar_registro(usuario, departamento, estado, region):
     usuario = usuario.strip().upper()
     departamento = departamento.strip().upper()
+    estado = estado.strip().upper()
 
     fila_existente, _ = consultar_usuario(usuario)
     if fila_existente is not None:
         return False
 
-    fecha = datetime.now(ZONA_HORARIA).strftime("%d/%m/%Y")
+    hoy = datetime.now(ZONA_HORARIA).date()
+    # Número de serie de fecha: así Sheets/Excel la tratan como fecha real
+    serial = (hoy - date(1899, 12, 30)).days
 
-    # RAW guarda la fecha como texto tal cual, sin que Sheets la reinterprete.
-    obtener_hoja().append_row(
-        [region, fecha, usuario, departamento, estado],
+    hoja = obtener_hoja()
+    respuesta = hoja.append_row(
+        [region, serial, usuario, departamento, estado],
         value_input_option="RAW",
     )
+
+    # Averiguar en qué fila quedó el registro, p. ej. "Registros!A270:E270"
+    rango = respuesta["updates"]["updatedRange"].split("!")[1]
+    fila = int(re.search(r"[A-Z]+(\d+)", rango).group(1))
+
+    sid = hoja.id
+    estilo = ESTILO_ESTADO.get(estado, ESTILO_ESTADO["PENDIENTE"])
+
+    hoja.spreadsheet.batch_update({"requests": [
+        # A: Registro (normal, centrado)
+        _formato(sid, fila, 0, 1, BLANCO, NEGRO, False),
+        # B: Fecha (negrita, centrada, d/m/yyyy; sin color de relleno,
+        #    ese se pone a mano)
+        _formato(sid, fila, 1, 2, BLANCO, NEGRO, True,
+                 {"type": "DATE", "pattern": "d/m/yyyy"}),
+        # C y D: Usuario y Departamento (normal, centrado)
+        _formato(sid, fila, 2, 4, BLANCO, NEGRO, False),
+        # E: Estado (negrita, centrado, colores según el estado)
+        _formato(sid, fila, 4, 5, estilo["fondo"], estilo["texto"], True),
+    ]})
 
     return True
 
 
 # ==================================================
-# 5. MENÚ PRINCIPAL Y NAVEGACIÓN
+# 6. MENÚ PRINCIPAL Y NAVEGACIÓN
 # ==================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -207,7 +354,7 @@ async def menu_desde_texto(
 
 
 # ==================================================
-# 6. NUEVO REGISTRO
+# 7. NUEVO REGISTRO
 # ==================================================
 
 async def nuevo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -316,8 +463,8 @@ async def recibir_estado(
     respuesta = update.message.text.strip().casefold()
 
     opciones = {
-        "realizado": "Realizado",
-        "pendiente": "Pendiente",
+        "realizado": "REALIZADO",
+        "pendiente": "PENDIENTE",
     }
 
     if respuesta not in opciones:
@@ -373,7 +520,7 @@ async def recibir_estado(
 
 
 # ==================================================
-# 7. BUSCAR USUARIO
+# 8. BUSCAR USUARIO
 # ==================================================
 
 async def iniciar_busqueda(
@@ -430,7 +577,7 @@ async def buscar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================================================
-# 8. ELIMINAR USUARIO
+# 9. ELIMINAR USUARIO
 # ==================================================
 
 async def iniciar_eliminacion(
@@ -553,7 +700,7 @@ async def confirmar_eliminacion(
 
 
 # ==================================================
-# 9. CANCELAR OPERACIONES
+# 10. CANCELAR OPERACIONES
 # ==================================================
 
 async def cancelar(
@@ -582,7 +729,7 @@ async def sesion_perdida(
 
 
 # ==================================================
-# 10. CONFIGURAR CONVERSACIONES Y EJECUTAR BOT
+# 11. CONFIGURAR CONVERSACIONES Y EJECUTAR BOT
 # ==================================================
 
 def handlers_de_estado(funcion_texto):
