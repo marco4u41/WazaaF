@@ -2,3 +2,4 @@ python-telegram-bot[webhooks]
 gspread
 python-dotenv
 tzdata
+openpyxl
