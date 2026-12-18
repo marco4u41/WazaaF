@@ -1,12 +1,14 @@
 import json
 import os
 import re
+from io import BytesIO
 from pathlib import Path
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
 import gspread
 from dotenv import load_dotenv
+from openpyxl import load_workbook
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -62,6 +64,13 @@ BOTONES_CONFIRMACION = [["Sí, eliminar", "No, cancelar"]]
 FILTRO_MENU = filters.Regex(
     r"^(📝 Nuevo registro|🔎 Buscar usuario|🗑 Eliminar usuario|❌ Cancelar)$"
 )
+
+# Estado con el que se guardan los usuarios importados desde Excel
+ESTADO_IMPORTACION = "PENDIENTE"
+
+# USER-Dpto-R1/R2: el usuario puede contener guiones;
+# departamento y región son los dos últimos segmentos.
+PATRON_USUARIO = re.compile(r"^\s*(.+)-([^-]+)-(R[12])\s*$", re.IGNORECASE)
 
 
 def teclado_menu():
@@ -325,7 +334,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "¡Bienvenido al sistema de registro!\n\n"
-        "Selecciona una operación:",
+        "Selecciona una operación:\n\n"
+        "También puedes enviarme un archivo .xlsx para importar "
+        "usuarios (formato USER-Dpto-R1/R2).",
         reply_markup=teclado_menu(),
     )
 
@@ -729,6 +740,191 @@ async def sesion_perdida(
 
 
 # ==================================================
+# 10b. IMPORTAR USUARIOS DESDE EXCEL
+# ==================================================
+
+def parsear_usuario(texto):
+    """'JPEREZ-VENTAS-R1' -> ('JPEREZ', 'VENTAS', 'R1') o None."""
+    coincidencia = PATRON_USUARIO.match(texto)
+    if not coincidencia:
+        return None
+
+    usuario, departamento, region = coincidencia.groups()
+    return (
+        usuario.strip().upper(),
+        departamento.strip().upper(),
+        region.strip().upper(),
+    )
+
+
+def leer_excel(contenido):
+    """Recorre todas las celdas de la primera hoja y extrae los usuarios.
+
+    Devuelve (lista de (usuario, dpto, region), lista de textos no válidos).
+    """
+    libro = load_workbook(BytesIO(contenido), read_only=True, data_only=True)
+    hoja = libro.worksheets[0]
+
+    validos = []
+    invalidos = []
+
+    for fila in hoja.iter_rows(values_only=True):
+        for celda in fila:
+            if celda is None:
+                continue
+
+            texto = str(celda).strip()
+            if not texto:
+                continue
+
+            datos = parsear_usuario(texto)
+
+            if datos:
+                validos.append(datos)
+            elif "-" in texto:
+                # Parece un usuario pero no cumple el formato
+                invalidos.append(texto)
+
+    libro.close()
+    return validos, invalidos
+
+
+def importar_usuarios(lista):
+    """Añade a la hoja los usuarios que no existan.
+
+    Devuelve (nuevos, ya_existian). Hace una sola lectura y una sola
+    escritura para no pasar el límite de peticiones de Google Sheets.
+    """
+    hoja = obtener_hoja()
+    filas = hoja.get_all_values()
+
+    existentes = {
+        f[2].strip().upper() for f in filas[1:] if len(f) > 2
+    }
+
+    nuevos = []
+    ya_existian = []
+    vistos = set()
+
+    for usuario, departamento, region in lista:
+        if usuario in existentes or usuario in vistos:
+            ya_existian.append(usuario)
+            continue
+
+        vistos.add(usuario)
+        nuevos.append((usuario, departamento, region))
+
+    if not nuevos:
+        return nuevos, ya_existian
+
+    hoy = datetime.now(ZONA_HORARIA).date()
+    serial = (hoy - date(1899, 12, 30)).days
+
+    respuesta = hoja.append_rows(
+        [
+            [region, serial, usuario, departamento, ESTADO_IMPORTACION]
+            for usuario, departamento, region in nuevos
+        ],
+        value_input_option="RAW",
+    )
+
+    # Primera fila donde se escribió, p. ej. "Registros!A270:E280"
+    rango = respuesta["updates"]["updatedRange"].split("!")[1]
+    primera_fila = int(re.search(r"[A-Z]+(\d+)", rango).group(1))
+
+    sid = hoja.id
+    estilo = ESTILO_ESTADO[ESTADO_IMPORTACION]
+    peticiones = []
+
+    for i in range(len(nuevos)):
+        fila = primera_fila + i
+        peticiones += [
+            _formato(sid, fila, 0, 1, BLANCO, NEGRO, False),
+            _formato(sid, fila, 1, 2, BLANCO, NEGRO, True,
+                     {"type": "DATE", "pattern": "d/m/yyyy"}),
+            _formato(sid, fila, 2, 4, BLANCO, NEGRO, False),
+            _formato(sid, fila, 4, 5, estilo["fondo"], estilo["texto"], True),
+        ]
+
+    hoja.spreadsheet.batch_update({"requests": peticiones})
+
+    return nuevos, ya_existian
+
+
+async def enviar_largo(update, texto):
+    """Telegram limita los mensajes a 4096 caracteres: se parte en bloques."""
+    bloque = ""
+
+    for linea in texto.split("\n"):
+        if len(bloque) + len(linea) + 1 > 3800:
+            await update.message.reply_text(bloque)
+            bloque = ""
+        bloque += linea + "\n"
+
+    if bloque.strip():
+        await update.message.reply_text(bloque, reply_markup=teclado_menu())
+
+
+async def recibir_excel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    await update.message.reply_text("📥 Procesando el archivo, un momento...")
+
+    try:
+        archivo = await update.message.document.get_file()
+        contenido = bytes(await archivo.download_as_bytearray())
+
+        lista, invalidos = leer_excel(contenido)
+
+        if not lista:
+            await update.message.reply_text(
+                "No encontré usuarios con el formato USER-Dpto-R1/R2 "
+                "en el archivo.",
+                reply_markup=teclado_menu(),
+            )
+            return
+
+        nuevos, ya_existian = importar_usuarios(lista)
+
+        lineas = [
+            "📊 IMPORTACIÓN TERMINADA\n",
+            f"Leídos: {len(lista)}",
+            f"Añadidos: {len(nuevos)}",
+            f"Ya registrados: {len(ya_existian)}",
+        ]
+
+        if invalidos:
+            lineas.append(f"Formato no válido: {len(invalidos)}")
+
+        if nuevos:
+            lineas.append(
+                f"\n✅ USUARIOS AÑADIDOS (estado {ESTADO_IMPORTACION}):"
+            )
+            for usuario, departamento, region in nuevos:
+                lineas.append(f"• {usuario} | {departamento} | {region}")
+        else:
+            lineas.append("\nNo hubo usuarios nuevos que añadir.")
+
+        if invalidos:
+            lineas.append("\n⚠️ NO CUMPLEN EL FORMATO:")
+            lineas += [f"• {texto}" for texto in invalidos[:30]]
+            if len(invalidos) > 30:
+                lineas.append(f"... y {len(invalidos) - 30} más")
+
+        await enviar_largo(update, "\n".join(lineas))
+
+    except Exception as error:
+        print(f"Error al importar Excel: {error}")
+
+        await update.message.reply_text(
+            "No se pudo procesar el archivo. Verifica que sea un .xlsx "
+            "válido e inténtalo de nuevo.",
+            reply_markup=teclado_menu(),
+        )
+
+
+# ==================================================
 # 11. CONFIGURAR CONVERSACIONES Y EJECUTAR BOT
 # ==================================================
 
@@ -812,6 +1008,11 @@ def main():
     )
 
     app.add_handler(conversacion)
+
+    # Importación de usuarios: basta con enviar un .xlsx al bot.
+    app.add_handler(
+        MessageHandler(filters.Document.FileExtension("xlsx"), recibir_excel)
+    )
 
     # Si el servicio se apagó a mitad de una conversación, el estado se pierde.
     # Este aviso evita que el bot parezca "muerto".
